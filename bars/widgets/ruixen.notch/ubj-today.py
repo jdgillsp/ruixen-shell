@@ -9,6 +9,15 @@ compact JSON summary to stdout. Never prints or echoes api_key.
 Optional endpoints (/api/autonomy/priorities, /api/backlog/board) use a shorter
 per-request timeout (OPTIONAL_TIMEOUT) so a slow optional endpoint degrades to an
 empty section instead of stalling the panel.
+
+Operator actions: `allowed_actions` is the subset of UBJ's own versioned
+GET /api/operator/allowed-actions response that UBJ marked `permitted: true`.
+This helper never decides permission itself and never dispatches anything (it
+only ever issues GET). It fails closed: offline, 401, timeout, an unrecognized
+`schema_version`/`control_plane`, a missing `halted` flag or a malformed action
+all yield `allowed_actions: []` (or drop that one action). While UBJ reports
+`halted`, mutating, dry-run and non-GET actions are dropped even if marked
+permitted.
 """
 from __future__ import annotations
 
@@ -21,6 +30,9 @@ import urllib.request
 
 OFFICE_TIMEOUT = 3.0
 OPTIONAL_TIMEOUT = 2.0
+ACTIONS_SCHEMA_VERSIONS = ("1.0",)
+ACTIONS_CONTROL_PLANE = "ubj"
+ACTIONS_MAX = 16
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -85,13 +97,77 @@ def _scrub(text: str, api_key: str) -> str:
     return out[:200]
 
 
+def _denied(status: str) -> dict:
+    return {"allowed_actions": [], "actions_status": status, "actions_halted": None}
+
+
+def _safe_action_path(path: object) -> bool:
+    return (
+        isinstance(path, str)
+        and path.startswith("/api/")
+        and len(path) <= 200
+        and "//" not in path
+        and not any(ch.isspace() or ch in "\\@#" for ch in path)
+    )
+
+
+def permitted_actions(doc: object) -> dict:
+    """Reduce UBJ's allowed-actions document to what UBJ explicitly permits.
+
+    Fail-closed: anything not positively recognized is treated as denied.
+    """
+    if not isinstance(doc, dict):
+        return _denied("malformed")
+    if doc.get("schema_version") not in ACTIONS_SCHEMA_VERSIONS:
+        return _denied("unsupported_schema")
+    if doc.get("control_plane") != ACTIONS_CONTROL_PLANE:
+        return _denied("unsupported_control_plane")
+    halted = doc.get("halted")
+    actions = doc.get("actions")
+    if not isinstance(halted, bool) or not isinstance(actions, list):
+        return _denied("malformed")
+
+    allowed: list[dict] = []
+    seen: set[str] = set()
+    for item in actions[:ACTIONS_MAX]:
+        if not isinstance(item, dict) or item.get("permitted") is not True:
+            continue
+        action_id, method, path = item.get("id"), item.get("method"), item.get("path")
+        mutating, dry_run = item.get("mutating"), item.get("dry_run")
+        if not isinstance(action_id, str) or not action_id or len(action_id) > 64 or action_id in seen:
+            continue
+        if method not in ("GET", "POST") or not _safe_action_path(path):
+            continue
+        if not isinstance(mutating, bool) or not isinstance(dry_run, bool):
+            continue
+        if halted and (mutating or dry_run or method != "GET"):
+            continue
+        seen.add(action_id)
+        allowed.append({
+            "id": action_id,
+            "label": str(item.get("label") or action_id)[:48],
+            "method": method,
+            "path": path,
+            "mutating": mutating,
+            "dry_run": dry_run,
+        })
+    return {"allowed_actions": allowed, "actions_status": "ok", "actions_halted": halted}
+
+
 def build_snapshot() -> dict:
     port, api_key = _load_connection()
     try:
         office = _get_json(port, api_key, "/api/office?days=7")
     except urllib.error.HTTPError as exc:
         msg = "UBJ rejected API key (HTTP 401)" if exc.code == 401 else f"UBJ returned HTTP {exc.code}"
-        return {"online": False, "error": _scrub(msg, api_key), "summary": {}, "attention": [], "compute": {}}
+        return {
+            "online": False,
+            "error": _scrub(msg, api_key),
+            "summary": {},
+            "attention": [],
+            "compute": {},
+            **_denied("offline"),
+        }
     except Exception as exc:
         return {
             "online": False,
@@ -99,6 +175,7 @@ def build_snapshot() -> dict:
             "summary": {},
             "attention": [],
             "compute": {},
+            **_denied("offline"),
         }
 
     totals = office.get("totals") if isinstance(office.get("totals"), dict) else {}
@@ -161,9 +238,10 @@ def build_snapshot() -> dict:
     import time
 
     deadline = time.monotonic() + OPTIONAL_TIMEOUT
-    pool = ThreadPoolExecutor(max_workers=2)
+    pool = ThreadPoolExecutor(max_workers=3)
     fut_pri = pool.submit(_get_json, port, api_key, "/api/autonomy/priorities?limit=5", OPTIONAL_TIMEOUT)
     fut_bd = pool.submit(_get_json, port, api_key, "/api/backlog/board", OPTIONAL_TIMEOUT)
+    fut_act = pool.submit(_get_json, port, api_key, "/api/operator/allowed-actions", OPTIONAL_TIMEOUT)
     try:
         pri = fut_pri.result(timeout=max(0.05, deadline - time.monotonic()))
         pol = pri.get("policy") if isinstance(pri.get("policy"), dict) else {}
@@ -217,6 +295,11 @@ def build_snapshot() -> dict:
         }
     except Exception:
         backlog = {}
+
+    try:
+        operator = permitted_actions(fut_act.result(timeout=max(0.05, deadline - time.monotonic())))
+    except Exception:
+        operator = _denied("unavailable")
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -227,6 +310,7 @@ def build_snapshot() -> dict:
         "attention": attention[:6],
         "compute": compute,
         "backlog": backlog,
+        **operator,
     }
 
 
