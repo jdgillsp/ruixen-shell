@@ -381,7 +381,17 @@ Item {
     // onEscapePressed handles the rest of the original priority order
     // (drill out of Search Files, then dismiss).
     Keys.onPressed: function(event) {
-      if (root.interceptShortcuts && (event.modifiers & Qt.AltModifier) && !(event.modifiers & Qt.ControlModifier)) {
+      if (event.key === Qt.Key_V && ((event.modifiers & Qt.ControlModifier) || (event.modifiers & Qt.MetaModifier))) {
+        // Omarchy's Super+V universal paste injects Ctrl+Shift+V whenever a
+        // terminal is the active window underneath this layer-shell overlay
+        // (and Ctrl+V otherwise). Qt TextInput ignores Ctrl+Shift+V / Meta+V
+        // by default, so handle them explicitly here.
+        searchInput.paste()
+        event.accepted = true
+      } else if (event.key === Qt.Key_C && (event.modifiers & Qt.ControlModifier) && (event.modifiers & Qt.ShiftModifier)) {
+        searchInput.copy()
+        event.accepted = true
+      } else if (root.interceptShortcuts && (event.modifiers & Qt.AltModifier) && !(event.modifiers & Qt.ControlModifier)) {
         root.shortcutPressed(event.key)
         event.accepted = true
       } else if (event.key === Qt.Key_Escape) {
